@@ -28,6 +28,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
+from .backup import encode_frame
 from .store import (
     BLOCK_SIZE,
     CalibrationStore,
@@ -98,6 +99,22 @@ class _Handler(BaseHTTPRequestHandler):
             return self.store.snapshot_view(name), spec
         raise StoreError(f"未知 view 取值: {spec}")
 
+    def _handle_backup_events(self, qs: dict[str, list[str]]) -> None:
+        """一次性导出 after_seq 之后的全部回执事件帧（备份补取）。"""
+        try:
+            after_seq = int(qs.get("after", ["0"])[0])
+        except (TypeError, ValueError) as e:
+            raise StoreError("after 必须是整数序号") from e
+        records = self.store.journal.records_after(after_seq)
+        body = b"".join(encode_frame(header, payload)
+                         for header, payload in records)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/hydrocal-backup-events")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     # ---------------------------------------------------------- 路由
 
     def do_GET(self) -> None:  # noqa: N802
@@ -115,6 +132,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json_ok({"snapshots": self.store.list_snapshots()})
             elif path == "/v1/stats":
                 self._json_ok(self.store.stats())
+            elif path == "/v1/backup/state":
+                self._json_ok({"journal_seq": self.store.journal.seq})
+            elif path == "/v1/backup/events":
+                self._handle_backup_events(qs)
             elif path.startswith("/v1/channels/") and path.endswith("/block"):
                 self._handle_read_block(path, qs)
             else:

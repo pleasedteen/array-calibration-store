@@ -173,7 +173,60 @@ hydrocal/
   store.py        存储引擎（manifest / 段 / 整理 / 崩溃恢复）
   server.py       HTTP 接口层（标准库 ThreadingHTTPServer）
   client.py       可选 Python 客户端
+  backup.py       全备归档、离线事件补取、任意回执点恢复与 CLI
 tests/
   test_store.py   单元测试
-replay.py         验收回放（两轮对照，自带数据）
+  test_http.py    HTTP 接口测试
+replay.py         192 批改通用验收回放（两轮对照，自带数据）
+backup_replay.py  标定库异地备份题目专用验收回放（两轮对照，自带数据）
+```
+
+## 7. 异地备份 / 离线补档 / 任意回执点恢复
+
+`backup.py` 在 HydroCal 之上增加了不参与 segment 整理的回执历史
+（`<data-dir>/history/journal.log`，逐帧 fsync）。源服务需要以
+`HYDROCAL_BACKUP_JOURNAL=1` 启动；普通 HydroCal 负载不设置该变量时
+行为和空间统计保持不变。备份程序使用两个可移植归档：
+
+- 全备目录：`manifest.json` + 按通道顺序拼接的 `blocks.bin`；
+- 补档目录：`MANIFEST.json` + `events/<seq>.hbevent`，每个批改帧携带
+  本批 8 个（或任意批次）原始块，留版/恢复/整理只携带事件元数据。
+
+验收命令使用确定性、不可压缩数据，自动完成正常关闭重启与 SIGKILL 异常
+重启两轮同负载对照：
+
+```bash
+python3 -I /workspace/hydrocal/backup_replay.py
+# 可选：--workdir /tmp/hydrocal-backup-replay（默认值，启动时清空）
+```
+
+该命令的固定负载与断言为：
+
+1. 全备包含 1024 个 8 KiB 块（`blocks.bin` 逻辑 8 MiB）；
+2. 全备后只在同一组 8 个通道上批改 32 次，共 2 MiB 原始批改负载；
+3. 第 8 批后留 `cal-v1`，第 18 批后留 `cal-v2`，第 26 批后整版恢复
+   `cal-v1`；第 24 批和恢复后各执行一次整理；
+4. 备份程序全备后退出，源端经历整理、最后一批回执后重启，再由备份程序
+   一次 `catchup` 取齐 seq 2..38（32 批改 + 2 留版 + 1 恢复 + 2 整理标记）；
+5. 补档目录全部文件逻辑大小约 2.09 MiB，断言 `<= 3 MiB`；
+6. 仅用全备和补档，从空目录逐点物化并校验全部 33 个批改/恢复回执点；
+7. 在整版恢复回执点启动真实 HydroCal 服务，HTTP 读回 1024 通道当前版和
+   两个留版，再用恢复出的凭据提交一批新调校并读回；
+8. 两轮分别验证正常 `rc=0` 重启与 SIGKILL `rc=-9` 后数据/凭据完整，
+   总计 118 项检查，实测约 8–13 秒，脚本在超过 80 秒或任一检查失败时
+   返回非零。
+
+也可单独使用备份程序：
+
+```bash
+python3 -I /workspace/hydrocal/hydrocal/backup.py full \
+  --source-url http://127.0.0.1:8721 --out /tmp/full-backup
+python3 -I /workspace/hydrocal/hydrocal/backup.py catchup \
+  --source-url http://127.0.0.1:8721 --full /tmp/full-backup \
+  --out /tmp/supplemental
+python3 -I /workspace/hydrocal/hydrocal/backup.py restore-point \
+  --full /tmp/full-backup --supplemental /tmp/supplemental \
+  --seq 31 --out /tmp/analysis-data
+python3 -I /workspace/hydrocal/hydrocal/__main__.py --data-dir /tmp/analysis-data \
+  --host 127.0.0.1 --port 0
 ```

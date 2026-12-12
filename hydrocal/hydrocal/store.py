@@ -25,6 +25,8 @@ import time
 import uuid
 from typing import Callable, Optional
 
+from .backup import BackupJournal, NullBackupJournal
+
 BLOCK_SIZE = 8 * 1024
 MAX_CHANNELS = 8192
 SCHEMA_VERSION = 1
@@ -146,22 +148,41 @@ def atomic_write(path: str, data: bytes) -> None:
 class CalibrationStore:
     """标定存储引擎。一个数据目录同一时间只允许一个服务进程打开。"""
 
-    def __init__(self, data_dir: str, crash_hooks: Optional[dict[str, Callable[[], None]]] = None):
+    def __init__(
+        self,
+        data_dir: str,
+        crash_hooks: Optional[dict[str, Callable[[], None]]] = None,
+        journal_enabled: Optional[bool] = None,
+    ):
         self.data_dir = os.path.abspath(data_dir)
         self.dir_current = os.path.join(self.data_dir, "current")
         self.dir_snapshot = os.path.join(self.data_dir, "snapshot")
         self.dir_segment = os.path.join(self.data_dir, "segment")
         self.dir_trash = os.path.join(self.data_dir, "trash")
+        self.dir_history = os.path.join(self.data_dir, "history")
         for d in (
             self.data_dir,
             self.dir_current,
             self.dir_snapshot,
             self.dir_segment,
             self.dir_trash,
+            self.dir_history,
         ):
             os.makedirs(d, exist_ok=True)
 
         self._lock = threading.RLock()
+        # 独立于 segment 整理的回执历史：备份程序离线后仍可一次补取。
+        # 默认关闭以保持纯标定库的原有空间语义；备份验收/生产备份可通过
+        # HYDROCAL_BACKUP_JOURNAL=1 或 journal_enabled=True 开启。
+        if journal_enabled is None:
+            journal_enabled = os.environ.get(
+                "HYDROCAL_BACKUP_JOURNAL", ""
+            ).strip().lower() in {"1", "true", "yes", "on"}
+        self.journal = (
+            BackupJournal(self.dir_history)
+            if journal_enabled
+            else NullBackupJournal()
+        )
         # 崩溃注入钩子（测试用）：
         #   after_segment  段落盘后、manifest 提交前 -> 整批缺席
         #   after_manifest manifest 改名后、回执前   -> 整批在场
@@ -365,6 +386,7 @@ class CalibrationStore:
 
             # 1) 校验全部输入（任何一项非法则整批不落任何东西）。
             norm: list[tuple[int, Optional[bytes]]] = []
+            journal_items: list[dict] = []
             seen_ch: set[int] = set()
             for ch, data in items:
                 ch = validate_channel(ch)
@@ -379,7 +401,17 @@ class CalibrationStore:
                             f"通道 {ch} 块大小必须为 {BLOCK_SIZE} 字节，实际 {len(data)}"
                         )
                     data = bytes(data)
+                    journal_items.append({
+                        "channel": ch,
+                        "op": "put",
+                        "length": BLOCK_SIZE,
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                    })
+                else:
+                    journal_items.append({"channel": ch, "op": "delete"})
                 norm.append((ch, data))
+
+            journal_payload = b"".join(data for _ch, data in norm if data is not None)
 
             # 2) 新段顺序写入全部块，一次 fsync 保证段整体落盘。
             seg_id = uuid.uuid4().hex
@@ -418,6 +450,16 @@ class CalibrationStore:
             if hook is not None:
                 hook()  # 测试：此刻 kill -> 重启后整批在场且可读
 
+            # 回执历史在 HTTP 响应发出前 fsync；备份程序稍后可一次补取。
+            self.journal.append(
+                "batch",
+                payload=journal_payload,
+                receipt_epoch=new_view.epoch,
+                receipt_token=new_view.token,
+                current_epoch=new_view.epoch,
+                current_token=new_view.token,
+                items=journal_items,
+            )
             self._view = new_view
             return new_view
 
@@ -434,6 +476,15 @@ class CalibrationStore:
                         entries=dict(self._view.entries), snapshot_name=name)
             self._persist_manifest(snap, snapshot_name=name)
             self._snapshots[name] = snap
+            self.journal.append(
+                "snapshot",
+                name=name,
+                snapshot_epoch=snap.epoch,
+                snapshot_token=snap.token,
+                current_epoch=self._view.epoch,
+                current_token=self._view.token,
+                items=[],
+            )
             return snap
 
     # ------------------------------------------------------------------ 恢复
@@ -454,6 +505,15 @@ class CalibrationStore:
             )
             self._persist_manifest(new_view)
             self._view = new_view
+            self.journal.append(
+                "restore",
+                name=name,
+                receipt_epoch=new_view.epoch,
+                receipt_token=new_view.token,
+                current_epoch=new_view.epoch,
+                current_token=new_view.token,
+                items=[],
+            )
             return new_view
 
     # ------------------------------------------------------------------ 整理
@@ -519,11 +579,21 @@ class CalibrationStore:
 
             if progress:
                 progress("整理完成")
-            return {
+            compact_result = {
                 "generation": generation,
                 "live_segments": len(live_segments),
                 "reclaimed_segments": len(dead),
             }
+            self.journal.append(
+                "compact",
+                generation=generation,
+                reclaimed_segments=len(dead),
+                live_segments=len(live_segments),
+                current_epoch=self._view.epoch,
+                current_token=self._view.token,
+                items=[],
+            )
+            return compact_result
         finally:
             with self._lock:
                 self._compact_running = False
@@ -568,6 +638,10 @@ class CalibrationStore:
             }
 
     def close(self) -> None:
+        try:
+            self.journal.close()
+        except Exception:  # noqa: BLE001
+            pass
         fd = getattr(self, "_lock_fd", -1)
         if fd < 0:
             return
